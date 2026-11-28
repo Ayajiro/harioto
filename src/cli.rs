@@ -30,6 +30,8 @@ Control commands:
   harioto ctl play <id or words>             Play this one now
   harioto ctl radio <id or words>            Open a radio from it and play
   harioto ctl queue <id or words>            Append to the current list
+  harioto ctl select <id, index or words>    Jump to a track in the list (or append it)
+  harioto ctl cue <id, index or words>       Load a track paused without playing out loud
   harioto ctl pause | resume | toggle        Pause, resume, switch
   harioto ctl next | prev | stop             Next, previous, stop
   harioto ctl volume <0-100>                 Volume
@@ -39,6 +41,9 @@ Control commands:
 Options:
   --json     Print JSON, for programs
   --limit N  How many at most
+  --paused   With ctl play/radio/select, load the track paused
+  --pos MS   With ctl play/radio/select/cue, start at this position in ms
+  --track T  With ctl radio, jump to this track inside the radio list
   --theme    Built-in themes: ember, mono, light. Overrides ~/.config/harioto/theme.json
              That file's palette can point at a terminal theme (Ghostty or JSON) to borrow its colours
              palette set to auto asks the terminal itself at startup
@@ -89,7 +94,7 @@ fn operands(args: &[String]) -> Vec<String> {
             skip_next = false;
             continue;
         }
-        if arg == "--limit" {
+        if matches!(arg.as_str(), "--limit" | "--pos" | "--position" | "--track") {
             skip_next = true;
             continue;
         }
@@ -197,7 +202,7 @@ pub async fn dispatch(args: &[String]) -> Option<Result<()>> {
 async fn ctl(ops: &[String], rest: &[String], json: bool) -> Result<()> {
     let Some(command) = ops.first().cloned() else {
         return fail(
-            "usage: harioto ctl <status|play|radio|queue|pause|resume|toggle|next|prev|stop|volume|normalize|remove>".into(),
+            "usage: harioto ctl <status|play|radio|queue|select|cue|pause|resume|toggle|next|prev|stop|volume|normalize|remove>".into(),
             json,
         );
     };
@@ -210,7 +215,25 @@ async fn ctl(ops: &[String], rest: &[String], json: bool) -> Result<()> {
     } else if !target.is_empty() {
         payload["target"] = serde_json::Value::from(target);
     }
-    let _ = rest;
+    if rest.iter().any(|a| a == "--paused") {
+        payload["paused"] = serde_json::Value::from(true);
+    }
+    if let Some(pos) = rest
+        .iter()
+        .position(|a| a == "--pos" || a == "--position")
+        .and_then(|i| rest.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        payload["position_ms"] = serde_json::Value::from(pos);
+    }
+    if let Some(track) = rest
+        .iter()
+        .position(|a| a == "--track")
+        .and_then(|i| rest.get(i + 1))
+        .cloned()
+    {
+        payload["track"] = serde_json::Value::from(track);
+    }
 
     let answer = match crate::control::request(payload).await {
         Ok(answer) => answer,

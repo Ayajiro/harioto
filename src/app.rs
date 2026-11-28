@@ -76,6 +76,7 @@ pub enum Msg {
     /// 背景問到 crates.io 上有比這份新的版本。
     Update(String),
     /// 多媒體鍵或控制中心按下來的指令。沒有人在等回覆。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Media(crate::control::Control),
     Tick,
 }
@@ -171,6 +172,8 @@ pub struct App {
     max_track_ms: u32,
     /// 多媒體鍵的把手，同時負責讓系統的「播放中」跟上。
     media: crate::media::Keys,
+    /// 上次把播放進度寫進 session.json 的時間。
+    last_session_save: Instant,
 }
 
 /// 命令列給的啟動選項。分開傳會讓參數列長到 clippy 出聲，所以一起帶進來。
@@ -206,7 +209,8 @@ impl App {
             playlist_state.select(Some(0));
         }
 
-        Self {
+        let has_startup_note = note.is_some();
+        let mut app = Self {
             audio,
             tx,
             should_quit: false,
@@ -249,7 +253,58 @@ impl App {
                 .unwrap_or(DEFAULT_MAX_MINUTES)
                 .saturating_mul(60_000),
             media,
+            last_session_save: Instant::now(),
+        };
+        app.restore_session(has_startup_note);
+        app
+    }
+
+    /// 啟動時從 session.json 恢復上次的播放清單與曲目進度，並保持暫停不自動出聲。
+    fn restore_session(&mut self, has_startup_note: bool) {
+        let Some(session) = crate::store::load_session() else {
+            return;
+        };
+        self.audio
+            .set_volume(session.volume.min(100) as f32 / 100.0);
+        self.normalize = session.normalize;
+        if session.tracks.is_empty() {
+            return;
         }
+        self.track_title = session.list_title;
+        self.tracks = session.tracks;
+        self.remember_seed(session.seed);
+        let index = session.index.unwrap_or(0).min(self.tracks.len() - 1);
+        self.track_state.select(Some(index));
+        self.play_at(index, session.position_ms, true, false);
+        if !has_startup_note {
+            self.set_status(
+                t!(
+                    "已恢復上次進度（暫停中，按空白鍵繼續）",
+                    "Restored last session (paused, press Space to resume)",
+                    "前回の続きを復元しました（一時停止中、Space で再開）"
+                )
+                .into(),
+            );
+        }
+    }
+
+    /// 把目前的播放清單、種子、曲目位置與設定存進 session.json。
+    pub fn save_session(&self) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let index = self.playing_index.or_else(|| self.track_state.selected());
+        let position_ms = self.now.as_ref().map(|n| n.position_ms()).unwrap_or(0);
+        let session = crate::store::Session {
+            list_title: self.track_title.clone(),
+            tracks: self.tracks.clone(),
+            seed: self.seed.clone(),
+            index,
+            position_ms,
+            volume: self.volume_percent().min(100) as u8,
+            normalize: self.normalize,
+        };
+        crate::store::save_session(&session);
     }
 
     /// 開關縮圖。終端機畫不出圖時說明原因，免得按了沒反應。
@@ -512,6 +567,7 @@ impl App {
             "リストは {} 曲",
             self.tracks.len()
         );
+        self.save_session();
     }
 
     // ---------- 控制通道 ----------
@@ -558,17 +614,10 @@ impl App {
     fn control(&mut self, control: crate::control::Control) -> serde_json::Value {
         use crate::control::Control;
 
-        // 緩衝中的曲目不接受暫停與繼續，要讓呼叫端知道指令沒有生效。
-        let buffering = self.now.as_ref().is_some_and(|n| n.buffering);
-        let mut note: Option<String> = None;
+        let note: Option<String> = None;
 
         let action = match control {
             Control::Status => return self.status_json(),
-            Control::Toggle | Control::Pause | Control::Resume if buffering => {
-                note =
-                    Some("the track is still buffering, so pause and resume do nothing yet".into());
-                "buffering"
-            }
             Control::Toggle => {
                 self.toggle_pause();
                 "toggle"
@@ -616,6 +665,59 @@ impl App {
                 self.drop_from_queue(index);
                 "remove"
             }
+            Control::Select {
+                target,
+                fallback,
+                paused,
+                position_ms,
+            } => {
+                let trimmed = target.trim();
+                let found = if trimmed.is_empty() {
+                    self.playing_index.or_else(|| self.track_state.selected())
+                } else {
+                    let wanted_id = youtube::extract_id(trimmed);
+                    let lower = trimmed.to_lowercase();
+                    self.tracks
+                        .iter()
+                        .position(|t| wanted_id.as_deref() == Some(t.id.as_str()))
+                        .or_else(|| {
+                            trimmed
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&n| n >= 1 && n <= self.tracks.len())
+                                .map(|n| n - 1)
+                        })
+                        .or_else(|| {
+                            self.tracks.iter().position(|t| {
+                                t.title.to_lowercase().contains(&lower)
+                                    || t.channel.to_lowercase().contains(&lower)
+                            })
+                        })
+                };
+
+                let index = match (found, fallback) {
+                    (Some(idx), _) => idx,
+                    (None, Some(video)) => {
+                        if let Some(reason) = Self::too_long_reason(&video, self.max_track_ms) {
+                            return serde_json::json!({ "error": reason });
+                        }
+                        self.tracks.push(video);
+                        self.tracks.len() - 1
+                    }
+                    (None, None) => {
+                        return serde_json::json!({
+                            "not_found": true,
+                            "error": "that track is not in the current list",
+                        });
+                    }
+                };
+
+                self.focus = Focus::Tracks;
+                self.pending_confirm = None;
+                self.track_state.select(Some(index));
+                self.play_at(index, position_ms, paused, !paused);
+                "select"
+            }
             Control::Normalize(wanted) => {
                 self.normalize = wanted.unwrap_or(!self.normalize);
                 self.apply_gain();
@@ -637,20 +739,26 @@ impl App {
                 tracks,
                 start,
                 seed,
+                paused,
+                position_ms,
             } => {
+                let target_id = tracks.get(start).map(|t| t.id.clone());
                 let (tracks, dropped) = Self::playable_only(tracks, self.max_track_ms);
                 if tracks.is_empty() {
                     return serde_json::json!({ "error": "nothing in that list can be played" });
                 }
+                let start = target_id
+                    .as_deref()
+                    .and_then(|id| tracks.iter().position(|t| t.id == id))
+                    .unwrap_or_else(|| start.min(tracks.len() - 1));
                 self.track_title = title;
                 self.tracks = tracks;
                 self.view = View::Search;
                 self.focus = Focus::Tracks;
                 self.pending_confirm = None;
-                let start = start.min(self.tracks.len() - 1);
                 self.track_state.select(Some(start));
-                self.play_index(start);
                 self.remember_seed(seed);
+                self.play_at(start, position_ms, paused, !paused);
                 self.status = if dropped > 0 {
                     tf!(
                         "清單共 {} 首（略過 {dropped} 首過長項目）",
@@ -692,6 +800,7 @@ impl App {
             }
         };
 
+        self.save_session();
         let mut answer = self.status_json();
         if let Some(object) = answer.as_object_mut() {
             object.insert("action".into(), serde_json::Value::from(action));
@@ -877,6 +986,7 @@ impl App {
             "リストから削除：{}",
             track.title
         ));
+        self.save_session();
     }
 
     fn remove_from_playlist(&mut self) {
@@ -991,21 +1101,37 @@ impl App {
     }
 
     fn play_index(&mut self, index: usize) {
+        self.play_at(index, 0, false, true);
+    }
+
+    fn play_at(&mut self, index: usize, position_ms: u32, paused: bool, record_history: bool) {
         let Some(video) = self.tracks.get(index).cloned() else {
             return;
         };
+        if paused {
+            self.audio.stop();
+        }
         self.playing_index = Some(index);
-        crate::history::record(crate::history::Kind::History, &video);
+        if record_history {
+            crate::history::record(crate::history::Kind::History, &video);
+        }
+        let clamped_pos = if video.duration_ms > 0 {
+            position_ms.min(video.duration_ms.saturating_sub(1))
+        } else {
+            position_ms
+        };
         self.now = Some(NowPlaying {
             video: video.clone(),
-            position_ms: 0,
+            position_ms: clamped_pos,
             marked_at: Instant::now(),
-            paused: false,
+            paused,
             buffering: true,
         });
         // 增益要等新的檔案真的接上去才改。這時候上一首可能還在響，
         // 先換增益會讓它突然變大或變小。
         self.load_cover(video.id.clone());
+        self.save_session();
+        self.last_session_save = Instant::now();
 
         let tx = self.tx.clone();
         let id = video.id.clone();
@@ -1071,6 +1197,7 @@ impl App {
         self.apply_gain();
         let text = self.normalize_status();
         self.set_status(text);
+        self.save_session();
     }
 
     /// 往前或往後換曲。自動接續時會跳過過長的曲目，避免卡在數小時的合輯上。
@@ -1119,18 +1246,20 @@ impl App {
         let Some(now) = self.now.as_mut() else {
             return;
         };
-        if now.buffering {
-            return;
-        }
         if now.paused {
             now.paused = false;
             now.marked_at = Instant::now();
-            self.audio.play();
+            if !now.buffering {
+                self.audio.play();
+            }
         } else {
             now.position_ms = now.position_ms();
             now.paused = true;
-            self.audio.pause();
+            if !now.buffering {
+                self.audio.pause();
+            }
         }
+        self.save_session();
     }
 
     fn seek_by(&mut self, delta_ms: i64) {
@@ -1144,6 +1273,7 @@ impl App {
         now.position_ms = target as u32;
         now.marked_at = Instant::now();
         self.audio.seek(target as u32);
+        self.save_session();
     }
 
     fn change_volume(&mut self, up: bool) {
@@ -1154,6 +1284,7 @@ impl App {
         };
         self.audio.set_volume(next);
         self.status = tf!("音量 {}%", "Volume {}%", "音量 {}%", self.volume_percent());
+        self.save_session();
     }
 
     // ---------- 清單移動 ----------
@@ -1214,6 +1345,7 @@ impl App {
                     Some(0)
                 });
                 self.focus = Focus::Tracks;
+                self.save_session();
             }
             Msg::Radio {
                 title,
@@ -1247,6 +1379,7 @@ impl App {
                     // 這首已經在放了，只要把它對應到新清單的第一位，放完自然接下一首。
                     self.playing_index = Some(0);
                     self.prefetch_next();
+                    self.save_session();
                 } else {
                     self.play_index(0);
                 }
@@ -1261,15 +1394,17 @@ impl App {
                 if !matches_current {
                     return;
                 }
-                if let Some(now) = self.now.as_mut() {
+                let (position_ms, paused) = if let Some(now) = self.now.as_mut() {
                     now.buffering = false;
-                    now.position_ms = 0;
                     now.marked_at = Instant::now();
-                }
+                    (now.position_ms, now.paused)
+                } else {
+                    (0, false)
+                };
                 // 從這一刻起喇叭裡換成這一首，增益先備好再載入。
                 self.audible = Some(video_id.clone());
                 self.apply_gain();
-                self.audio.load(path);
+                self.audio.load_at(path, position_ms, paused);
                 if !self.loudness.contains_key(&video_id) {
                     spawn_measure(self.tx.clone(), video_id, path_for_measure);
                 }
@@ -1330,6 +1465,10 @@ impl App {
                     now.position_ms = position_ms;
                     now.marked_at = Instant::now();
                     now.paused = false;
+                }
+                if self.last_session_save.elapsed() >= Duration::from_secs(5) {
+                    self.save_session();
+                    self.last_session_save = Instant::now();
                 }
             }
             AudioEvent::Ended => {
@@ -1458,6 +1597,7 @@ impl App {
                 self.audible = None;
                 self.now = None;
                 self.status = t!("已停止", "Stopped", "停止しました").into();
+                self.save_session();
             }
             _ => {}
         }

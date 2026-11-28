@@ -33,13 +33,22 @@ pub enum Control {
     Normalize(Option<bool>),
     /// 從目前清單拿掉一首：給影片 ID，或不給表示正在播的那首。
     Remove(Option<String>),
-    /// 換掉右欄的清單並從 start 開始播。
+    /// 跳到清單中的指定曲目（若不在清單中且有 fallback 則補入清單），可指定保持暫停與起始毫秒。
+    Select {
+        target: String,
+        fallback: Option<Video>,
+        paused: bool,
+        position_ms: u32,
+    },
+    /// 換掉右欄的清單並從 start 開始播（或保持暫停）。
     Replace {
         title: String,
         tracks: Vec<Video>,
         start: usize,
         /// 這份清單的電台種子，沒有就是點播或搜尋結果。
         seed: Option<Video>,
+        paused: bool,
+        position_ms: u32,
     },
     /// 接在目前清單後面。
     Queue(Vec<Video>),
@@ -143,6 +152,24 @@ where
     Ok(())
 }
 
+async fn send_control(control: Control, tx: &UnboundedSender<Msg>) -> Value {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx
+        .send(Msg::Control {
+            control,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return json!({ "error": "the player has exited" });
+    }
+
+    match reply_rx.await {
+        Ok(value) => value,
+        Err(_) => json!({ "error": "the player did not answer" }),
+    }
+}
+
 async fn dispatch(request: Value, tx: &UnboundedSender<Msg>) -> Value {
     let command = request
         .get("command")
@@ -154,6 +181,57 @@ async fn dispatch(request: Value, tx: &UnboundedSender<Msg>) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let track = request
+        .get("track")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let paused = request
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let position_ms = request
+        .get("position_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+
+    if matches!(command.as_str(), "select" | "jump" | "cue") {
+        let chosen = if !track.is_empty() {
+            track
+        } else {
+            target.trim().to_string()
+        };
+        let want_paused = paused || command == "cue";
+        let first = send_control(
+            Control::Select {
+                target: chosen.clone(),
+                fallback: None,
+                paused: want_paused,
+                position_ms,
+            },
+            tx,
+        )
+        .await;
+        if first.get("not_found").and_then(Value::as_bool) == Some(true) && !chosen.is_empty() {
+            return match resolve(&chosen).await {
+                Ok(video) => {
+                    send_control(
+                        Control::Select {
+                            target: chosen,
+                            fallback: Some(video),
+                            paused: want_paused,
+                            position_ms,
+                        },
+                        tx,
+                    )
+                    .await
+                }
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+        }
+        return first;
+    }
 
     let control = match command.as_str() {
         "status" => Control::Status,
@@ -178,12 +256,31 @@ async fn dispatch(request: Value, tx: &UnboundedSender<Msg>) -> Value {
         },
         "radio" => match resolve(&target).await {
             Ok(seed) => match api::radio_with_seed(&seed, RADIO_LIMIT).await {
-                Ok(tracks) => Control::Replace {
-                    title: tf!("電台：{}", "Radio: {}", "ラジオ：{}", seed.title),
-                    tracks,
-                    start: 0,
-                    seed: Some(seed),
-                },
+                Ok(mut tracks) => {
+                    let mut start = 0;
+                    if !track.is_empty() {
+                        let wanted_id = youtube::extract_id(&track);
+                        let lower = track.to_lowercase();
+                        if let Some(pos) = tracks.iter().position(|t| {
+                            wanted_id.as_deref() == Some(t.id.as_str())
+                                || t.title.to_lowercase().contains(&lower)
+                        }) {
+                            start = pos;
+                        } else if let Ok(extra) = resolve(&track).await {
+                            let insert_at = 1.min(tracks.len());
+                            tracks.insert(insert_at, extra);
+                            start = insert_at;
+                        }
+                    }
+                    Control::Replace {
+                        title: tf!("電台：{}", "Radio: {}", "ラジオ：{}", seed.title),
+                        tracks,
+                        start,
+                        seed: Some(seed),
+                        paused,
+                        position_ms,
+                    }
+                }
                 Err(e) => return json!({ "error": e.to_string() }),
             },
             Err(e) => return json!({ "error": e.to_string() }),
@@ -194,6 +291,8 @@ async fn dispatch(request: Value, tx: &UnboundedSender<Msg>) -> Value {
                 tracks: vec![video],
                 start: 0,
                 seed: None,
+                paused,
+                position_ms,
             },
             Err(e) => return json!({ "error": e.to_string() }),
         },
@@ -204,21 +303,7 @@ async fn dispatch(request: Value, tx: &UnboundedSender<Msg>) -> Value {
         other => return json!({ "error": format!("unknown command: {other}") }),
     };
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if tx
-        .send(Msg::Control {
-            control,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        return json!({ "error": "the player has exited" });
-    }
-
-    match reply_rx.await {
-        Ok(value) => value,
-        Err(_) => json!({ "error": "the player did not answer" }),
-    }
+    send_control(control, tx).await
 }
 
 /// 把使用者給的字串變成一首曲目：影片 ID 或網址就直接查，其餘當成搜尋關鍵字。

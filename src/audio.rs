@@ -24,7 +24,11 @@ const TICK: Duration = Duration::from_millis(200);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
 pub enum AudioCommand {
-    Load(PathBuf),
+    Load {
+        path: PathBuf,
+        position_ms: u32,
+        paused: bool,
+    },
     Play,
     Pause,
     Seek(u32),
@@ -176,15 +180,31 @@ impl AudioPlayer {
 
             loop {
                 match rx.recv_timeout(TICK) {
-                    Ok(AudioCommand::Load(path)) => {
+                    Ok(AudioCommand::Load {
+                        path,
+                        position_ms,
+                        paused,
+                    }) => {
                         out.sink.clear();
+                        if paused {
+                            out.sink.pause();
+                        }
                         match std::fs::File::open(&path)
                             .map_err(|e| e.to_string())
                             .and_then(|f| rodio::Decoder::try_from(f).map_err(|e| e.to_string()))
                         {
                             Ok(decoder) => {
                                 out.sink.append(decoder);
-                                out.sink.play();
+                                if position_ms > 0 {
+                                    let _ = out
+                                        .sink
+                                        .try_seek(Duration::from_millis(position_ms as u64));
+                                }
+                                if paused {
+                                    out.sink.pause();
+                                } else {
+                                    out.sink.play();
+                                }
                                 out.loaded = true;
                                 out.current = Some(path);
                             }
@@ -266,7 +286,15 @@ impl AudioPlayer {
     }
 
     pub fn load(&self, path: PathBuf) {
-        self.send(AudioCommand::Load(path));
+        self.load_at(path, 0, false);
+    }
+
+    pub fn load_at(&self, path: PathBuf, position_ms: u32, paused: bool) {
+        self.send(AudioCommand::Load {
+            path,
+            position_ms,
+            paused,
+        });
     }
 
     pub fn play(&self) {

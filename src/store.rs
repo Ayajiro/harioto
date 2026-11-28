@@ -144,6 +144,53 @@ impl Library {
     }
 }
 
+/// 上次播放階段的狀態，啟動時用來恢復清單與播放位置（保持暫停）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub list_title: String,
+    pub tracks: Vec<Video>,
+    pub seed: Option<Video>,
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub position_ms: u32,
+    #[serde(default = "default_volume")]
+    pub volume: u8,
+    #[serde(default = "default_normalize")]
+    pub normalize: bool,
+}
+
+fn default_volume() -> u8 {
+    50
+}
+
+fn default_normalize() -> bool {
+    true
+}
+
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+pub fn load_session() -> Option<Session> {
+    let text = std::fs::read_to_string(session_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn save_session(session: &Session) {
+    let path = session_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(text) = serde_json::to_string_pretty(session) else {
+        return;
+    };
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, &text).is_ok() && std::fs::rename(&temp, &path).is_ok() {
+        return;
+    }
+    let _ = std::fs::write(&path, text);
+}
+
 /// 測試會改動 XDG_CONFIG_HOME，一次只能跑一個。
 #[cfg(test)]
 pub static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -225,5 +272,31 @@ mod tests {
         assert_eq!(removed.id, "a");
         assert_eq!(library.find("我的").unwrap().tracks.len(), 1);
         assert!(library.remove_track("我的", "a").is_err());
+    }
+
+    #[test]
+    fn saves_and_restores_session() {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("建立暫存目錄");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
+
+        let session = Session {
+            list_title: "電台：測試".into(),
+            tracks: vec![video("s1"), video("s2")],
+            seed: Some(video("s1")),
+            index: Some(1),
+            position_ms: 42_000,
+            volume: 65,
+            normalize: true,
+        };
+        save_session(&session);
+
+        let loaded = load_session().expect("讀回 session");
+        assert_eq!(loaded.list_title, "電台：測試");
+        assert_eq!(loaded.tracks.len(), 2);
+        assert_eq!(loaded.index, Some(1));
+        assert_eq!(loaded.position_ms, 42_000);
+        assert_eq!(loaded.volume, 65);
+        assert!(loaded.normalize);
     }
 }

@@ -159,7 +159,7 @@ fn tools() -> Value {
         },
         {
             "name": "harioto_ctl",
-            "description": "Control a running harioto player: check status, play a track, open a radio, queue a track, pause/resume/toggle, skip next/prev, stop, adjust volume, toggle loudness normalization, or remove a track.",
+            "description": "Control a running harioto player: check status, play a track, open a radio, queue a track, select/cue a track (optionally paused), pause/resume/toggle, skip next/prev, stop, adjust volume, toggle loudness normalization, or remove a track.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,6 +170,8 @@ fn tools() -> Value {
                             "play",
                             "radio",
                             "queue",
+                            "select",
+                            "cue",
                             "pause",
                             "resume",
                             "toggle",
@@ -184,7 +186,19 @@ fn tools() -> Value {
                     },
                     "target": {
                         "type": "string",
-                        "description": "Video id, YouTube url, or search words for play/radio/queue/remove; on/off/toggle for normalize; or volume level (0-100) if level is omitted",
+                        "description": "Video id, YouTube url, index, or search words for play/radio/queue/select/cue/remove; on/off/toggle for normalize; or volume level (0-100) if level is omitted",
+                    },
+                    "track": {
+                        "type": "string",
+                        "description": "Optional video id or search words to jump to within a radio list",
+                    },
+                    "paused": {
+                        "type": "boolean",
+                        "description": "If true, load the track in paused state without playing out loud",
+                    },
+                    "position_ms": {
+                        "type": "integer",
+                        "description": "Optional playback position in milliseconds to seek to",
                     },
                     "level": {
                         "type": "integer",
@@ -255,6 +269,7 @@ async fn call(id: Value, params: Value) -> Value {
         "harioto_ctl" => {
             let command = text("command");
             let target = text("target");
+            let track = text("track");
             let mut payload = json!({ "command": command });
             if command == "volume" {
                 if let Some(level) = args
@@ -266,6 +281,15 @@ async fn call(id: Value, params: Value) -> Value {
                 }
             } else if !target.is_empty() {
                 payload["target"] = Value::from(target);
+            }
+            if !track.is_empty() {
+                payload["track"] = Value::from(track);
+            }
+            if let Some(paused) = args.get("paused").and_then(Value::as_bool) {
+                payload["paused"] = Value::from(paused);
+            }
+            if let Some(pos) = args.get("position_ms").and_then(Value::as_u64) {
+                payload["position_ms"] = Value::from(pos);
             }
             match crate::control::request(payload).await {
                 Ok(answer) => match answer.get("error").and_then(Value::as_str) {

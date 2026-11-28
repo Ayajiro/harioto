@@ -412,5 +412,6 @@ async fn run(
         }
     }
 
+    app.save_session();
     Ok(())
 }
